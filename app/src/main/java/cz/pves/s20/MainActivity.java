@@ -35,11 +35,17 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
  * Orvibo S20 – vyhledání zásuvek v místní síti (UDP broadcast, port 10000)
  * a jejich zapínání / vypínání. Názvy zásuvek se ukládají podle MAC.
+ * Navíc RF 433 MHz vypínače Orvibo ovládané přes bránu AllOne (typ IRDxxx).
+ * RF vypínače jsou jen přijímače – zobrazuje se poslední odeslaný příkaz.
  */
 public class MainActivity extends Activity {
 
@@ -60,6 +66,8 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
 
     private LinearLayout list;
+    private LinearLayout plugList;
+    private LinearLayout rfList;
     private TextView info;
     private Button scanBtn;
     private boolean scanning = false;
@@ -77,6 +85,20 @@ public class MainActivity extends Activity {
     }
 
     private final Map<String, Plug> plugs = new LinkedHashMap<>();
+
+    /** RF vypínač přes AllOne – používá se jen na UI vlákně. */
+    private static class Rf {
+        String rfid, name, gw, key = "2A00";
+        Boolean on;
+        boolean busy;
+        View row;
+        TextView label;
+        Button zap, vyp;
+    }
+
+    private final List<Rf> rfs = new ArrayList<>();
+    private final Map<String, String> gateways = new LinkedHashMap<>();      // MAC brány -> IP (UI vlákno)
+    private final Map<String, String> devTypes = new ConcurrentHashMap<>();  // MAC -> typ (síťové vlákno)
 
     // ------------------------------------------------------------------ UI
 
@@ -104,6 +126,17 @@ public class MainActivity extends Activity {
         scanBtn.setOnClickListener(v -> scan());
         top.addView(scanBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
 
+        Button addBtn = new Button(this);
+        addBtn.setText("+ Vypínač");
+        addBtn.setTextColor(Color.WHITE);
+        addBtn.setAllCaps(false);
+        addBtn.setBackground(rounded(Color.rgb(60, 60, 60)));
+        addBtn.setPadding(dp(12), 0, dp(12), 0);
+        addBtn.setOnClickListener(v -> addRfDialog());
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
+        alp.setMargins(dp(8), 0, 0, 0);
+        top.addView(addBtn, alp);
+
         info = new TextView(this);
         info.setTextColor(Color.LTGRAY);
         info.setTextSize(13);
@@ -116,10 +149,19 @@ public class MainActivity extends Activity {
         list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(0, dp(8), 0, 0);
+        list.addView(header("Zásuvky S20"));
+        plugList = new LinearLayout(this);
+        plugList.setOrientation(LinearLayout.VERTICAL);
+        list.addView(plugList);
+        list.addView(header("Vypínače (přes AllOne)"));
+        rfList = new LinearLayout(this);
+        rfList.setOrientation(LinearLayout.VERTICAL);
+        list.addView(rfList);
         scroll.addView(list);
         root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         setContentView(root);
+        loadRfs();
 
         WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         if (wm != null) {
@@ -214,7 +256,7 @@ public class MainActivity extends Activity {
         p.toggle.setOnClickListener(v -> toggle(p));
         row.addView(p.toggle, new LinearLayout.LayoutParams(dp(130), dp(56)));
 
-        list.addView(row, rlp);
+        plugList.addView(row, rlp);
         updateRow(p);
     }
 
@@ -265,12 +307,21 @@ public class MainActivity extends Activity {
         final List<InetAddress> targets = broadcastTargets();
 
         net.execute(() -> {
-            Map<String, String> found = discover(targets);
+            Map<String, String> all = discover(targets);
+            Map<String, String> found = new LinkedHashMap<>();
+            Map<String, String> gws = new LinkedHashMap<>();
+            for (Map.Entry<String, String> e : all.entrySet()) {
+                String t = devTypes.get(e.getKey());
+                if (t != null && t.startsWith("IRD")) gws.put(e.getKey(), e.getValue());
+                else found.put(e.getKey(), e.getValue());
+            }
             Map<String, Boolean> states = new LinkedHashMap<>();
             for (Map.Entry<String, String> e : found.entrySet()) {
                 states.put(e.getKey(), queryState(e.getValue(), e.getKey()));
             }
             ui.post(() -> {
+                gateways.putAll(gws);
+                seedRfs();
                 for (Map.Entry<String, String> e : found.entrySet()) {
                     Plug p = plugs.get(e.getKey());
                     if (p == null) {
@@ -289,7 +340,7 @@ public class MainActivity extends Activity {
                 String cas = new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date());
                 info.setText(found.isEmpty()
                         ? "Žádná zásuvka nenalezena (" + cas + ") – jste ve stejné Wi-Fi?"
-                        : "Nalezeno zásuvek: " + found.size() + "  (" + cas + ")");
+                        : "Zásuvek: " + found.size() + ", brána AllOne: " + (gateways.isEmpty() ? "ne" : "ano") + "  (" + cas + ")");
                 scanning = false;
                 scanBtn.setEnabled(true);
             });
@@ -333,6 +384,252 @@ public class MainActivity extends Activity {
         });
     }
 
+    // ------------------------------------------------------- RF vypínače
+
+    private TextView header(String t) {
+        TextView h = new TextView(this);
+        h.setText(t);
+        h.setTextColor(Color.rgb(120, 170, 255));
+        h.setTextSize(14);
+        h.setTypeface(Typeface.DEFAULT_BOLD);
+        h.setPadding(dp(2), dp(14), 0, dp(2));
+        return h;
+    }
+
+    private void loadRfs() {
+        String js = prefs.getString("__vypinace", null);
+        if (js == null) return;
+        try {
+            JSONArray a = new JSONArray(js);
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.getJSONObject(i);
+                Rf r = new Rf();
+                r.rfid = o.getString("rfid");
+                r.name = o.optString("name", "Vypínač");
+                r.gw = o.optString("gw", "");
+                r.key = o.optString("key", "2A00");
+                if (o.has("on") && !o.isNull("on")) r.on = o.getBoolean("on");
+                rfs.add(r);
+                addRfRow(r);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void saveRfs() {
+        try {
+            JSONArray a = new JSONArray();
+            for (Rf r : rfs) {
+                JSONObject o = new JSONObject();
+                o.put("rfid", r.rfid);
+                o.put("name", r.name);
+                o.put("gw", r.gw == null ? "" : r.gw);
+                o.put("key", r.key);
+                o.put("on", r.on == null ? JSONObject.NULL : r.on);
+                a.put(o);
+            }
+            prefs.edit().putString("__vypinace", a.toString()).apply();
+        } catch (Exception ignored) { }
+    }
+
+    /** První spuštění: předvyplnit už spárované vypínače 1A2B01 a 1A2B02. */
+    private void seedRfs() {
+        if (prefs.contains("__vypinace") || gateways.isEmpty() || !rfs.isEmpty()) return;
+        String gw = gateways.keySet().iterator().next();
+        for (int i = 1; i <= 2; i++) {
+            Rf r = new Rf();
+            r.rfid = "1A2B0" + i;
+            r.name = "Vypínač " + i;
+            r.gw = gw;
+            rfs.add(r);
+            addRfRow(r);
+        }
+        saveRfs();
+    }
+
+    private String nextRfid() {
+        int max = 0x1A2B00;
+        for (Rf r : rfs) {
+            try { max = Math.max(max, Integer.parseInt(r.rfid, 16)); } catch (Exception ignored) { }
+        }
+        return String.format("%06X", max + 1);
+    }
+
+    private void addRfRow(Rf r) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(10), dp(10), dp(10));
+        row.setBackground(rounded(C_ROW));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.setMargins(0, dp(6), 0, 0);
+
+        r.label = new TextView(this);
+        r.label.setTextColor(Color.WHITE);
+        r.label.setTextSize(15);
+        r.label.setOnLongClickListener(v -> { rfMenu(r); return true; });
+        row.addView(r.label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button edit = new Button(this);
+        edit.setText("\u270E");
+        edit.setTextSize(18);
+        edit.setTextColor(Color.WHITE);
+        edit.setBackground(rounded(Color.rgb(60, 60, 60)));
+        edit.setOnClickListener(v -> rfMenu(r));
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(dp(44), dp(48));
+        elp.setMargins(dp(4), 0, dp(6), 0);
+        row.addView(edit, elp);
+
+        r.zap = new Button(this);
+        r.zap.setText("ZAP");
+        r.zap.setTextColor(Color.WHITE);
+        r.zap.setTypeface(Typeface.DEFAULT_BOLD);
+        r.zap.setOnClickListener(v -> rfSend(r, true));
+        LinearLayout.LayoutParams zlp = new LinearLayout.LayoutParams(dp(70), dp(52));
+        zlp.setMargins(0, 0, dp(6), 0);
+        row.addView(r.zap, zlp);
+
+        r.vyp = new Button(this);
+        r.vyp.setText("VYP");
+        r.vyp.setTextColor(Color.WHITE);
+        r.vyp.setTypeface(Typeface.DEFAULT_BOLD);
+        r.vyp.setOnClickListener(v -> rfSend(r, false));
+        row.addView(r.vyp, new LinearLayout.LayoutParams(dp(70), dp(52)));
+
+        r.row = row;
+        rfList.addView(row, rlp);
+        updateRf(r);
+    }
+
+    private void updateRf(Rf r) {
+        String st = r.on == null ? "?" : (r.on ? "ZAP" : "VYP");
+        r.label.setText(r.name + "\nRF " + r.rfid + " · naposledy: " + st);
+        r.zap.setBackground(rounded(Boolean.TRUE.equals(r.on) ? C_ON : Color.rgb(70, 70, 70)));
+        r.vyp.setBackground(rounded(Boolean.FALSE.equals(r.on) ? Color.rgb(110, 110, 110) : Color.rgb(70, 70, 70)));
+        r.zap.setEnabled(!r.busy);
+        r.vyp.setEnabled(!r.busy);
+    }
+
+    private void rfSend(Rf r, boolean zap) {
+        if (r.busy) return;
+        String gw = (r.gw != null && gateways.containsKey(r.gw)) ? r.gw
+                : (gateways.isEmpty() ? null : gateways.keySet().iterator().next());
+        if (gw == null) {
+            info.setText("Brána AllOne nenalezena – Prohledat síť");
+            return;
+        }
+        if (r.gw == null || r.gw.isEmpty()) r.gw = gw;
+        final String ip = gateways.get(gw), gmac = gw, rfid = r.rfid, key = r.key;
+        r.busy = true;
+        r.on = zap;
+        updateRf(r);
+        net.execute(() -> {
+            boolean ok = false;
+            try {
+                InetAddress a = InetAddress.getByName(ip);
+                drain();
+                send(subscribePkt(gmac), a);
+                sleep(150);
+                send(rfPkt(gmac, rfid, key, zap), a);
+                long end = System.currentTimeMillis() + 800;
+                while (System.currentTimeMillis() < end && !ok) {
+                    DatagramPacket pk = receive();
+                    if (pk == null) continue;
+                    byte[] d = pk.getData();
+                    if (pk.getLength() >= 6 && d[4] == 0x64 && d[5] == 0x63
+                            && pk.getAddress().getHostAddress().equals(ip)) ok = true;
+                }
+            } catch (Exception ignored) { }
+            final boolean potvrzeno = ok;
+            ui.post(() -> {
+                r.busy = false;
+                updateRf(r);
+                saveRfs();
+                if (!potvrzeno) info.setText("Brána nepotvrdila příkaz pro " + r.name);
+            });
+        });
+    }
+
+    private void rfMenu(Rf r) {
+        new AlertDialog.Builder(this)
+                .setTitle(r.name + " (RF " + r.rfid + ")")
+                .setItems(new String[]{"Přejmenovat", "Spárovat znovu", "Smazat"}, (d, which) -> {
+                    if (which == 0) renameRf(r);
+                    else if (which == 1) pairRf(r);
+                    else {
+                        new AlertDialog.Builder(this)
+                                .setMessage("Smazat '" + r.name + "' ze seznamu? (Vypínač si kód pamatuje dál.)")
+                                .setPositiveButton("Smazat", (dd, w) -> {
+                                    rfs.remove(r);
+                                    rfList.removeView(r.row);
+                                    saveRfs();
+                                })
+                                .setNegativeButton("Zrušit", null)
+                                .show();
+                    }
+                })
+                .show();
+    }
+
+    private void renameRf(Rf r) {
+        EditText et = new EditText(this);
+        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        et.setText(r.name);
+        et.setSelectAllOnFocus(true);
+        new AlertDialog.Builder(this)
+                .setTitle("Název vypínače")
+                .setView(et)
+                .setPositiveButton("Uložit", (d, w) -> {
+                    String n = et.getText().toString().trim();
+                    if (!n.isEmpty()) { r.name = n; updateRf(r); saveRfs(); }
+                })
+                .setNegativeButton("Zrušit", null)
+                .show();
+    }
+
+    private void pairRf(Rf r) {
+        new AlertDialog.Builder(this)
+                .setTitle("Spárovat " + r.name)
+                .setMessage("Podržte tlačítko na vypínači, až pípne, a pak klepněte na Spárovat.\nPošle se kód RF " + r.rfid + ".")
+                .setPositiveButton("Spárovat", (d, w) -> rfSend(r, true))
+                .setNegativeButton("Zrušit", null)
+                .show();
+    }
+
+    private void addRfDialog() {
+        if (gateways.isEmpty()) {
+            info.setText("Brána AllOne zatím nenalezena – nejdřív Prohledat síť");
+            return;
+        }
+        final String rfid = nextRfid();
+        EditText et = new EditText(this);
+        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        et.setText("Vypínač " + (rfs.size() + 1));
+        et.setSelectAllOnFocus(true);
+        new AlertDialog.Builder(this)
+                .setTitle("Nový vypínač (RF " + rfid + ")")
+                .setView(et)
+                .setPositiveButton("Přidat", (d, w) -> {
+                    Rf r = new Rf();
+                    r.rfid = rfid;
+                    String n = et.getText().toString().trim();
+                    r.name = n.isEmpty() ? "Vypínač" : n;
+                    r.gw = gateways.keySet().iterator().next();
+                    rfs.add(r);
+                    addRfRow(r);
+                    saveRfs();
+                    pairRf(r);
+                })
+                .setNegativeButton("Zrušit", null)
+                .show();
+    }
+
+    private static byte[] rfPkt(String gwMac, String rfid, String key, boolean on) {
+        java.util.Random rnd = new java.util.Random();
+        return concat(new byte[]{0x68, 0x64, 0x00, 0x1E, 0x64, 0x63}, hexToBytes(gwMac), PAD,
+                new byte[]{0, 0, 0, 0, (byte) rnd.nextInt(256), (byte) rnd.nextInt(256), (byte) (on ? 1 : 0)},
+                hexToBytes(key), hexToBytes(rfid));
+    }
+
     // ------------------------------------------------------- protokol S20
 
     private static final byte[] PAD = {0x20, 0x20, 0x20, 0x20, 0x20, 0x20};
@@ -367,6 +664,7 @@ public class MainActivity extends Activity {
                 if (len >= 13 && d[0] == 0x68 && d[1] == 0x64 && d[4] == 0x71 && d[5] == 0x61) {
                     String mac = bytesToHex(d, 7, 6);
                     found.put(mac, pk.getAddress().getHostAddress());
+                    if (len >= 37) devTypes.put(mac, new String(d, 31, 6, java.nio.charset.StandardCharsets.US_ASCII));
                 }
             }
         }
